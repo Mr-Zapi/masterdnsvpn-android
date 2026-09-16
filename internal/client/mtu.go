@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,21 @@ import (
 	VpnProto "masterdnsvpn-go/internal/vpnproto"
 )
 
-var ErrNoValidConnections = errors.New("no valid connections after mtu testing")
+var (
+	ErrNoValidConnections = errors.New("no valid connections after mtu testing")
+	// errMTUProbeTimeout marks a probe that got no answer at all. An oversized
+	// probe is normally dropped, so this is expected and retrying it only burns
+	// another full timeout; binarySearchMTU therefore does not retry it.
+	errMTUProbeTimeout = errors.New("mtu probe timeout")
+)
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 const (
 	mtuProbeCodeLength  = 4
@@ -85,6 +100,89 @@ type mtuDecision struct {
 }
 
 func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, int, int, int) {
+	valid, up, down, chars := c.optimizeMTUResolversInner(connections)
+	return c.capResolverPool(valid, up, down, chars)
+}
+
+// capResolverPool keeps at most RESOLVER_POOL_SIZE resolvers active, choosing
+// the ones with the best download/upload MTU and, as a tie-break, the best live
+// loss/latency. 0 disables the cap. The session MTU is recomputed over the
+// kept resolvers.
+func (c *Client) capResolverPool(valid []Connection, up int, down int, chars int) ([]Connection, int, int, int) {
+	if c == nil || c.cfg.ResolverPoolSize <= 0 || len(valid) <= c.cfg.ResolverPoolSize {
+		return valid, up, down, chars
+	}
+
+	ranked := make([]Connection, len(valid))
+	copy(ranked, valid)
+	ranked = c.rankResolversByQuality(ranked)
+
+	kept := ranked[:c.cfg.ResolverPoolSize]
+	keptKeys := make(map[string]struct{}, len(kept))
+	for _, conn := range kept {
+		keptKeys[conn.Key] = struct{}{}
+	}
+	for _, conn := range valid {
+		if conn.Key == "" {
+			continue
+		}
+		if _, ok := keptKeys[conn.Key]; ok {
+			continue
+		}
+		c.balancer.SetConnectionValidity(conn.Key, false)
+	}
+
+	validConns, minUpload, minDownload, minUploadChars := summarizeValidMTUConnections(kept)
+	return validConns, minUpload, minDownload, minUploadChars
+}
+
+// rankResolversByQuality orders resolvers by download MTU, then upload MTU,
+// then live loss and RTT, so the pool cap keeps the resolvers that can carry
+// the largest fragments over the fastest paths.
+func (c *Client) rankResolversByQuality(conns []Connection) []Connection {
+	type scored struct {
+		conn Connection
+		loss uint64
+		rtt  uint64
+		has  bool
+	}
+	items := make([]scored, len(conns))
+	for i, conn := range conns {
+		loss, rtt, ok := c.balancer.ResolverQuality(conn.Key)
+		items[i] = scored{conn: conn, loss: loss, rtt: rtt, has: ok}
+	}
+
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.conn.DownloadMTUBytes != b.conn.DownloadMTUBytes {
+			return a.conn.DownloadMTUBytes > b.conn.DownloadMTUBytes
+		}
+		if a.conn.UploadMTUBytes != b.conn.UploadMTUBytes {
+			return a.conn.UploadMTUBytes > b.conn.UploadMTUBytes
+		}
+		// Prefer resolvers with measured quality over unmeasured ones.
+		if a.has != b.has {
+			return a.has
+		}
+		if a.has && b.has {
+			if a.loss != b.loss {
+				return a.loss < b.loss
+			}
+			if a.rtt != b.rtt {
+				return a.rtt < b.rtt
+			}
+		}
+		return false
+	})
+
+	out := make([]Connection, len(items))
+	for i := range items {
+		out[i] = items[i].conn
+	}
+	return out
+}
+
+func (c *Client) optimizeMTUResolversInner(connections []Connection) ([]Connection, int, int, int) {
 	if !c.cfg.AutoRemoveLowMTUServers {
 		return summarizeValidMTUConnections(connections)
 	}
@@ -92,7 +190,14 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 	validConns, oldMinUp, oldMinDown, _ := summarizeValidMTUConnections(connections)
 	totalValid := len(validConns)
 
-	if totalValid < 5 {
+	// The optimizer needs at least two resolvers to have anything to drop.
+	// Aggressive mode also applies to small pools (>= 3) so a single low-MTU
+	// outlier does not cap a small but otherwise fast resolver set.
+	minValidForOptimizer := 5
+	if c.cfg.MTUOptimizerAggressive {
+		minValidForOptimizer = 3
+	}
+	if totalValid < minValidForOptimizer {
 		return summarizeValidMTUConnections(validConns)
 	}
 
@@ -143,9 +248,31 @@ func (c *Client) optimizeMTUResolvers(connections []Connection) ([]Connection, i
 		minGainDown = 160
 	}
 
+	if c.cfg.MTUOptimizerAggressive {
+		// Tighter tolerance: a resolver within ~15% of the p75 is kept, an
+		// outlier below it is dropped if the resulting MTU gain is worthwhile.
+		if toleranceRatio < 0.85 {
+			toleranceRatio = 0.85
+		}
+		if minGainUp > 24 {
+			minGainUp = 24
+		}
+		if minGainDown > 96 {
+			minGainDown = 96
+		}
+	}
+
 	maxAllowedDrops := int(float64(totalValid) * maxDropRatio)
 	if maxAllowedDrops < 1 {
 		maxAllowedDrops = 1
+	}
+
+	// When the user wants to keep K resolvers, never drop below K. If the pool
+	// is already smaller than K, keep optimizing MTU (we cannot reach K anyway).
+	if c.cfg.ResolverPoolSize > 0 && totalValid > c.cfg.ResolverPoolSize {
+		if poolDrops := totalValid - c.cfg.ResolverPoolSize; poolDrops < maxAllowedDrops {
+			maxAllowedDrops = poolDrops
+		}
 	}
 
 	const (
@@ -323,48 +450,16 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 	if len(scanConnections) == 0 {
 		return ErrNoValidConnections
 	}
+	if sampled := c.selectMTUScanConnections(scanConnections); len(sampled) < len(scanConnections) {
+		c.deactivateUnscannedResolvers(scanConnections, sampled)
+		scanConnections = sampled
+	}
 
-	uploadCaps := c.precomputeUploadCaps()
 	workerCount := min(max(1, c.cfg.EffectiveMTUTestParallelism()), len(scanConnections))
 	c.logMTUStart(workerCount)
 	c.prepareMTUSuccessOutputFile()
 
-	counters := &mtuScanCounters{}
-	if workerCount <= 1 {
-		for idx := range scanConnections {
-			if err := ctx.Err(); err != nil {
-				return nil
-			}
-			conn := scanConnections[idx]
-			c.runConnectionMTUTest(ctx, conn, idx+1, len(scanConnections), uploadCaps[conn.Domain], counters)
-		}
-	} else {
-		jobs := make(chan int, len(scanConnections))
-		var wg sync.WaitGroup
-		for range workerCount {
-			wg.Go(func() {
-				for idx := range jobs {
-					if err := ctx.Err(); err != nil {
-						return
-					}
-					conn := scanConnections[idx]
-					c.runConnectionMTUTest(ctx, conn, idx+1, len(scanConnections), uploadCaps[conn.Domain], counters)
-				}
-			})
-		}
-
-		for idx := range scanConnections {
-			select {
-			case <-ctx.Done():
-				close(jobs)
-				wg.Wait()
-				return nil
-			case jobs <- idx:
-			}
-		}
-		close(jobs)
-		wg.Wait()
-	}
+	c.probeAllConnectionsMTU(ctx, scanConnections)
 
 	activeConns := c.balancer.ActiveConnections()
 	validConns, minUpload, minDownload, minUploadChars := c.optimizeMTUResolvers(activeConns)
@@ -376,14 +471,350 @@ func (c *Client) RunInitialMTUTests(ctx context.Context) error {
 	}
 
 	c.applySyncedMTUState(minUpload, minDownload, minUploadChars)
+	c.cacheMTUResults(validConns, minUpload, minDownload)
 	c.appendMTUUsageSeparatorOnce()
 	c.logMTUCompletion(validConns)
 	return nil
 }
 
+// selectMTUScanConnections bounds the MTU scan to a spread sample of the
+// resolver pool when MTU_TEST_MAX_RESOLVERS is set. The sample strides across
+// the (IP-sorted) list so it does not bias toward a single subnet.
+func (c *Client) selectMTUScanConnections(conns []Connection) []Connection {
+	maxScan := 0
+	if c != nil {
+		maxScan = c.cfg.MTUTestMaxResolvers
+		// When a scan cap is set, always scan at least as many resolvers as the
+		// pool wants to keep.
+		if maxScan > 0 {
+			if pool := c.cfg.ResolverPoolSize; pool > maxScan {
+				maxScan = pool
+			}
+		}
+	}
+	if maxScan <= 0 || len(conns) <= maxScan {
+		return conns
+	}
+
+	sampled := make([]Connection, 0, maxScan)
+	step := float64(len(conns)) / float64(maxScan)
+	for i := 0; i < maxScan; i++ {
+		idx := int(float64(i) * step)
+		if idx >= len(conns) {
+			idx = len(conns) - 1
+		}
+		sampled = append(sampled, conns[idx])
+	}
+	return sampled
+}
+
+// deactivateUnscannedResolvers marks every resolver that was not part of the
+// bounded scan inactive, so it cannot drag the session MTU before the resolver
+// health loop validates it against the (higher) session MTU.
+func (c *Client) deactivateUnscannedResolvers(all []Connection, scanned []Connection) {
+	if c == nil || c.balancer == nil || len(scanned) >= len(all) {
+		return
+	}
+	scannedKeys := make(map[string]struct{}, len(scanned))
+	for _, conn := range scanned {
+		scannedKeys[conn.Key] = struct{}{}
+	}
+	for _, conn := range all {
+		if conn.Key == "" {
+			continue
+		}
+		if _, ok := scannedKeys[conn.Key]; ok {
+			continue
+		}
+		c.balancer.SetConnectionValidity(conn.Key, false)
+	}
+}
+
+// probeAllConnectionsMTU runs the per-resolver MTU probes with bounded
+// parallelism. It only measures and applies per-connection results; callers
+// decide how to fold them into the session MTU.
+func (c *Client) probeAllConnectionsMTU(ctx context.Context, scanConnections []Connection) {
+	if c == nil || c.balancer == nil || len(scanConnections) == 0 {
+		return
+	}
+
+	uploadCaps := c.precomputeUploadCaps()
+	workerCount := min(max(1, c.cfg.EffectiveMTUTestParallelism()), len(scanConnections))
+	counters := &mtuScanCounters{}
+	if workerCount <= 1 {
+		for idx := range scanConnections {
+			if err := ctx.Err(); err != nil {
+				return
+			}
+			conn := scanConnections[idx]
+			c.runConnectionMTUTest(ctx, conn, idx+1, len(scanConnections), uploadCaps[conn.Domain], counters)
+		}
+		return
+	}
+
+	jobs := make(chan int, len(scanConnections))
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for idx := range jobs {
+				if err := ctx.Err(); err != nil {
+					return
+				}
+				conn := scanConnections[idx]
+				c.runConnectionMTUTest(ctx, conn, idx+1, len(scanConnections), uploadCaps[conn.Domain], counters)
+			}
+		})
+	}
+
+	for idx := range scanConnections {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
+		case jobs <- idx:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+// mtuCacheSessionKey stores the optimized, session-wide MTU alongside the
+// per-resolver entries so a fast start reuses the same value the optimizer
+// picked instead of the raw minimum.
+const mtuCacheSessionKey = "__session__"
+
+// cacheMTUResults stores the discovered MTUs for the next fast start.
+func (c *Client) cacheMTUResults(conns []Connection, sessionUpload, sessionDownload int) {
+	if c == nil || c.mtuCache == nil {
+		return
+	}
+	now := time.Now()
+	for _, conn := range conns {
+		if conn.Key == "" || conn.UploadMTUBytes <= 0 || conn.DownloadMTUBytes <= 0 {
+			continue
+		}
+		c.mtuCache.put(conn.Key, conn.UploadMTUBytes, conn.DownloadMTUBytes, now)
+	}
+	if sessionUpload > 0 && sessionDownload > 0 {
+		c.mtuCache.put(mtuCacheSessionKey, sessionUpload, sessionDownload, now)
+	}
+	if err := c.mtuCache.persist(); err != nil && c.log != nil && c.log.Enabled(logger.LevelWarn) {
+		c.log.Warnf("<yellow>MTU cache write failed: %v</yellow>", err)
+	}
+}
+
+// seedMTUFromCache applies cached MTU values to the balancer so the session can
+// start immediately. It returns true when at least one fresh entry was applied.
+func (c *Client) seedMTUFromCache() bool {
+	if c == nil || c.balancer == nil || c.mtuCache == nil {
+		return false
+	}
+	conns := c.balancer.AllConnections()
+	if len(conns) == 0 {
+		return false
+	}
+
+	now := time.Now()
+	seeded := 0
+	for _, conn := range conns {
+		entry, ok := c.mtuCache.get(conn.Key, now)
+		if !ok {
+			continue
+		}
+		_ = c.balancer.ApplyMTUProbeResult(
+			conn.Key,
+			entry.Upload,
+			c.encodedCharsForPayload(entry.Upload),
+			entry.Download,
+			0,
+			true,
+		)
+		seeded++
+	}
+	if seeded == 0 {
+		return false
+	}
+
+	up, down, chars, ok := c.minActiveMTU()
+	if !ok {
+		return false
+	}
+	// Prefer the optimized session-wide value cached by the last discovery so
+	// the fast start does not regress to the raw minimum.
+	if entry, ok := c.mtuCache.get(mtuCacheSessionKey, now); ok {
+		up, down, chars = entry.Upload, entry.Download, c.encodedCharsForPayload(entry.Upload)
+	}
+	c.applySyncedMTUState(up, down, chars)
+	if c.log != nil {
+		c.log.Infof(
+			"\U0001F4E6 <green>MTU: started from cache for <cyan>%d</cyan> resolver(s) (UP=<cyan>%d</cyan>, DOWN=<cyan>%d</cyan>); refreshing in background</green>",
+			seeded, up, down,
+		)
+	}
+	return true
+}
+
+// seedSafeMTUDefaults marks every resolver valid with conservative MTU values so
+// the session can start before the first background discovery finishes.
+func (c *Client) seedSafeMTUDefaults() bool {
+	if c == nil || c.balancer == nil {
+		return false
+	}
+	conns := c.balancer.AllConnections()
+	if len(conns) == 0 {
+		return false
+	}
+
+	upload := c.cfg.MinUploadMTU
+	if upload <= 0 {
+		upload = minUploadMTUFloor
+	}
+	if c.cfg.MaxUploadMTU > 0 && upload > c.cfg.MaxUploadMTU {
+		upload = c.cfg.MaxUploadMTU
+	}
+	download := c.cfg.MinDownloadMTU
+	if download <= 0 {
+		download = minDownloadMTUFloor
+	}
+	if c.cfg.MaxDownloadMTU > 0 && download > c.cfg.MaxDownloadMTU {
+		download = c.cfg.MaxDownloadMTU
+	}
+	chars := c.encodedCharsForPayload(upload)
+
+	for _, conn := range conns {
+		if conn.Key == "" {
+			continue
+		}
+		_ = c.balancer.ApplyMTUProbeResult(conn.Key, upload, chars, download, 0, true)
+	}
+	c.applySyncedMTUState(upload, download, chars)
+	if c.log != nil {
+		c.log.Infof(
+			"\U0001F4E6 <yellow>MTU: no cache, starting with safe defaults (UP=<cyan>%d</cyan>, DOWN=<cyan>%d</cyan>); discovering in background</yellow>",
+			upload, download,
+		)
+	}
+	return true
+}
+
+// minActiveMTU returns the minimum upload/download MTU across active resolvers.
+func (c *Client) minActiveMTU() (upload int, download int, chars int, ok bool) {
+	if c == nil || c.balancer == nil {
+		return 0, 0, 0, false
+	}
+	for _, conn := range c.balancer.ActiveConnections() {
+		if conn.UploadMTUBytes <= 0 || conn.DownloadMTUBytes <= 0 {
+			continue
+		}
+		if upload == 0 || conn.UploadMTUBytes < upload {
+			upload = conn.UploadMTUBytes
+		}
+		if download == 0 || conn.DownloadMTUBytes < download {
+			download = conn.DownloadMTUBytes
+		}
+	}
+	if upload <= 0 || download <= 0 {
+		return 0, 0, 0, false
+	}
+	return upload, download, c.encodedCharsForPayload(upload), true
+}
+
+// runBackgroundMTUDiscovery refreshes resolver MTUs while the tunnel is up and
+// hot-applies the new session MTU. It never blocks startup.
+func (c *Client) runBackgroundMTUDiscovery(ctx context.Context) {
+	if c == nil || c.balancer == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil && c.log != nil {
+			c.log.Errorf("<red>MTU background discovery panic: %v</red>", r)
+		}
+	}()
+
+	// Let the session settle so the first probes do not compete with startup.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(2 * time.Second):
+	}
+
+	conns := c.balancer.AllConnections()
+	if len(conns) == 0 {
+		return
+	}
+	if sampled := c.selectMTUScanConnections(conns); len(sampled) < len(conns) {
+		c.deactivateUnscannedResolvers(conns, sampled)
+		conns = sampled
+	}
+	if c.log != nil {
+		c.log.Infof("\U0001F50D <cyan>MTU: background discovery started</cyan>")
+	}
+
+	c.probeAllConnectionsMTU(ctx, conns)
+
+	activeConns := c.balancer.ActiveConnections()
+	validConns, up, down, chars := c.optimizeMTUResolvers(activeConns)
+	applied := false
+	if len(validConns) > 0 && up > 0 && down > 0 {
+		c.applySyncedMTUState(up, down, chars)
+		applied = true
+	}
+	c.cacheMTUResults(validConns, up, down)
+	if c.log != nil && applied {
+		c.log.Infof("\U0001F4CF <green>MTU: background discovery applied (UP=<cyan>%d</cyan>, DOWN=<cyan>%d</cyan>)</green>", up, down)
+	}
+}
+
+// runResolverPoolCurator periodically enforces RESOLVER_POOL_SIZE, keeping the
+// best resolvers by MTU and live loss/latency as the health loop re-admits
+// additional resolvers over time.
+func (c *Client) runResolverPoolCurator(ctx context.Context) {
+	ticker := time.NewTicker(resolverPoolCuratorInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.enforceResolverPoolCap()
+		}
+	}
+}
+
+const resolverPoolCuratorInterval = 10 * time.Second
+
+func (c *Client) enforceResolverPoolCap() {
+	if c == nil || c.balancer == nil {
+		return
+	}
+	limit := c.cfg.ResolverPoolSize
+	if limit <= 0 {
+		return
+	}
+
+	active := c.balancer.ActiveConnections()
+	if len(active) <= limit {
+		return
+	}
+
+	ranked := c.rankResolversByQuality(active)
+	for _, conn := range ranked[limit:] {
+		if conn.Key == "" {
+			continue
+		}
+		c.balancer.SetConnectionValidity(conn.Key, false)
+	}
+}
+
 func (c *Client) runResolverHealthLoop(ctx context.Context) {
 	if c == nil || c.balancer == nil {
 		return
+	}
+
+	if c.cfg.ResolverPoolSize > 0 {
+		go c.runResolverPoolCurator(ctx)
 	}
 
 	recheckInterval := c.resolverHealthRecheckInterval()
@@ -1068,6 +1499,11 @@ func (c *Client) binarySearchMTU(ctx context.Context, label string, minValue, ma
 				rtt = measuredRTT
 				break
 			}
+			// A silent drop means the value is likely above the path limit.
+			// Retrying only costs another full timeout, so stop here.
+			if errors.Is(err, errMTUProbeTimeout) {
+				break
+			}
 		}
 		return ok, rtt
 	}
@@ -1102,15 +1538,13 @@ func (c *Client) binarySearchMTU(ctx context.Context, label string, minValue, ma
 		bestRTT = rtt
 	}
 
-	// Stop narrowing once the remaining range is within the tolerance. An
-	// overshoot probe can only fail by timing out, so each costs a full
-	// MTU_TEST_TIMEOUT and those dominate startup. best is always a value that
-	// actually passed, so this only ever gives up a few bytes of MTU.
-	tolerance := max(c.cfg.MTUSearchTolerance, 1)
-
 	left := low + 1
 	right := high - 1
-	for left <= right && (right-left) >= tolerance {
+	tolerance := c.mtuSearchTolerance
+	if tolerance < 1 {
+		tolerance = 1
+	}
+	for left <= right {
 		if err := ctx.Err(); err != nil {
 			return 0, 0
 		}
@@ -1121,6 +1555,11 @@ func (c *Client) binarySearchMTU(ctx context.Context, label string, minValue, ma
 			left = mid + 1
 		} else {
 			right = mid - 1
+		}
+		// Stop once the remaining window is within tolerance. The result is a
+		// few bytes conservative but skips several timeout-penalized probes.
+		if right-left < tolerance {
+			break
 		}
 	}
 	if c.log != nil && c.log.Enabled(logger.LevelDebug) {
@@ -1154,6 +1593,10 @@ func (c *Client) sendUploadMTUProbe(ctx context.Context, conn Connection, probeT
 		return false, 0, nil
 	}
 
+	if err := c.waitProbeGate(ctx); err != nil {
+		return false, 0, err
+	}
+
 	startedAt := time.Now()
 	response, err := c.exchangeUDPQuery(probeTransport, query, timeout)
 	if err != nil {
@@ -1165,6 +1608,9 @@ func (c *Client) sendUploadMTUProbe(ctx context.Context, conn Connection, probeT
 			conn.ResolverLabel,
 			conn.Domain,
 		)
+		if isTimeoutError(err) {
+			return false, 0, errMTUProbeTimeout
+		}
 		return false, 0, nil
 	}
 	rtt := time.Since(startedAt)
@@ -1272,6 +1718,10 @@ func (c *Client) sendDownloadMTUProbe(ctx context.Context, conn Connection, prob
 		return false, 0, nil
 	}
 
+	if err := c.waitProbeGate(ctx); err != nil {
+		return false, 0, err
+	}
+
 	startedAt := time.Now()
 	response, err := c.exchangeUDPQuery(probeTransport, query, timeout)
 	if err != nil {
@@ -1283,6 +1733,9 @@ func (c *Client) sendDownloadMTUProbe(ctx context.Context, conn Connection, prob
 			conn.ResolverLabel,
 			conn.Domain,
 		)
+		if isTimeoutError(err) {
+			return false, 0, errMTUProbeTimeout
+		}
 		return false, 0, nil
 	}
 

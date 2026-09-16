@@ -12,11 +12,11 @@ if (keystorePropsFile.exists()) {
 }
 
 android {
-    namespace 'com.masterdnsvpn.client'
+    namespace 'com.masterdnsvpn.client.main'
     compileSdk 35
 
     defaultConfig {
-        applicationId "com.masterdnsvpn.client"
+        applicationId "com.masterdnsvpn.client.main"
         minSdk 21
         targetSdk 35
         versionCode 2
