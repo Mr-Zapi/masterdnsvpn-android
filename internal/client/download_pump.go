@@ -26,6 +26,7 @@ package client
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"sort"
 	"sync"
@@ -56,6 +57,12 @@ const (
 	downloadPumpMaintenanceInterval = 250 * time.Millisecond
 	// downloadPumpMaxInFlightPerResolver caps the adaptive in-flight ramp so a
 	// single resolver cannot be flooded even on very healthy paths.
+	// downloadPumpHotWindow is how long a resolver stays "hot" after it last
+	// returned actual download data. reserve() services hot resolvers first and
+	// only falls back to the cold ones when every hot slot is busy, which is the
+	// downlink equivalent of the hybrid loss/latency strategy used uplink.
+	downloadPumpHotWindow = 30 * time.Second
+
 	downloadPumpMaxInFlightPerResolver = 32
 	// downloadPumpMaxInFlightTotal bounds the total number of outstanding polls
 	// across every downlink resolver, so a very large resolver pool cannot
@@ -78,11 +85,21 @@ type downlinkPump struct {
 	refreshedAt   time.Time
 }
 
+// downlinkPoll identifies one poll request that was actually handed to the
+// writer. Replies are matched back by the DNS transaction ID they echo, so an
+// upload reply or an unsolicited datagram from the same resolver can never
+// settle a poll slot it did not answer.
+type downlinkPoll struct {
+	dnsID  uint16
+	sentAt time.Time
+}
+
 type downlinkPumpState struct {
 	conn         Connection
 	addr         *net.UDPAddr
 	label        string
-	inflight     int
+	inflight     int // reserved slots; always >= len(pending)
+	pending      []downlinkPoll
 	target       int
 	lastSent     time.Time
 	lastResp     time.Time
@@ -140,18 +157,19 @@ func (c *Client) startDownloadPumps(ctx context.Context) {
 }
 
 // noteDownlinkResponse is called from the RX path for every inbound tunnel
-// datagram. It settles the in-flight budget of the sending downlink resolver.
-// It is a no-op unless an async pump is installed and the sender is part of the
-// downlink partition.
-func (c *Client) noteDownlinkResponse(addr *net.UDPAddr, size int) {
-	if c == nil || addr == nil {
+// datagram that parsed successfully. It settles the in-flight budget of the
+// sending downlink resolver only when the reply echoes the DNS transaction ID
+// of one of the polls this pump actually sent. It is a no-op unless an async
+// pump is installed and the sender is part of the downlink partition.
+func (c *Client) noteDownlinkResponse(addr *net.UDPAddr, packet []byte) {
+	if c == nil || addr == nil || len(packet) < 2 {
 		return
 	}
 	pump := c.downlinkPump.Load()
 	if pump == nil {
 		return
 	}
-	pump.noteResponse(addr, size)
+	pump.noteResponse(addr, binary.BigEndian.Uint16(packet[:2]), len(packet))
 }
 
 // downloadPumpEnabled reports whether the pump should run. It is on when the
@@ -325,25 +343,46 @@ func (p *downlinkPump) reserve(now time.Time) *downlinkPumpState {
 	}
 
 	n := len(p.order)
-	for i := 0; i < n; i++ {
-		idx := (p.rr + i) % n
-		state := p.states[p.order[idx]]
-		if state == nil {
-			continue
+	if n == 0 {
+		return nil
+	}
+
+	// Pass 0: resolvers that recently returned download data (hybrid bias).
+	// Pass 1: everything else, so a recovered or freshly discovered resolver is
+	// still probed once the productive ones are saturated.
+	for pass := 0; pass < 2; pass++ {
+		for i := 0; i < n; i++ {
+			idx := (p.rr + i) % n
+			state := p.states[p.order[idx]]
+			if state == nil {
+				continue
+			}
+			if pass == 0 && !pumpStateHot(state, now) {
+				continue
+			}
+			if state.inflight >= state.target {
+				continue
+			}
+			if !state.lastSent.IsZero() && now.Sub(state.lastSent) < downloadPumpMinSendInterval {
+				continue
+			}
+			state.inflight++
+			state.lastSent = now
+			p.inflightTotal++
+			p.rr = (idx + 1) % n
+			return state
 		}
-		if state.inflight >= state.target {
-			continue
-		}
-		if !state.lastSent.IsZero() && now.Sub(state.lastSent) < downloadPumpMinSendInterval {
-			continue
-		}
-		state.inflight++
-		state.lastSent = now
-		p.inflightTotal++
-		p.rr = (idx + 1) % n
-		return state
 	}
 	return nil
+}
+
+// pumpStateHot reports whether a resolver delivered download data recently
+// enough to be preferred by the downlink scheduler.
+func pumpStateHot(state *downlinkPumpState, now time.Time) bool {
+	if state == nil || state.lastDataResp.IsZero() {
+		return false
+	}
+	return now.Sub(state.lastDataResp) <= downloadPumpHotWindow
 }
 
 func (p *downlinkPump) rollback(state *downlinkPumpState) {
@@ -360,8 +399,11 @@ func (p *downlinkPump) rollback(state *downlinkPumpState) {
 	p.mu.Unlock()
 }
 
-// noteResponse settles an in-flight poll for the resolver that answered.
-func (p *downlinkPump) noteResponse(addr *net.UDPAddr, size int) {
+// noteResponse settles exactly the poll that the reply answers, matched by DNS
+// transaction ID. Replies that do not match an outstanding poll (upload traffic
+// sharing the resolver, unsolicited/spoofed datagrams, replies to pings sent by
+// the ping manager) are ignored, so they cannot inflate the pump rate.
+func (p *downlinkPump) noteResponse(addr *net.UDPAddr, dnsID uint16, size int) {
 	if p == nil || addr == nil {
 		return
 	}
@@ -371,21 +413,32 @@ func (p *downlinkPump) noteResponse(addr *net.UDPAddr, size int) {
 
 	p.mu.Lock()
 	state := p.states[key]
+	matched := false
 	if state != nil {
-		if state.inflight > 0 {
-			state.inflight--
+		for i, poll := range state.pending {
+			if poll.dnsID != dnsID {
+				continue
+			}
+			state.pending = append(state.pending[:i], state.pending[i+1:]...)
+			if state.inflight > 0 {
+				state.inflight--
+			}
 			if p.inflightTotal > 0 {
 				p.inflightTotal--
 			}
+			matched = true
+			break
 		}
-		state.lastResp = now
-		if size > downloadPumpDataResponseSize {
-			state.lastDataResp = now
+		if matched {
+			state.lastResp = now
+			if size > downloadPumpDataResponseSize {
+				state.lastDataResp = now
+			}
 		}
 	}
 	p.mu.Unlock()
 
-	if state == nil {
+	if !matched {
 		return
 	}
 
@@ -442,12 +495,16 @@ func (p *downlinkPump) send(ctx context.Context, state *downlinkPumpState) bool 
 		return false
 	}
 
+	// Snapshot the resolver binding under the pump lock: refresh() rewrites
+	// conn/addr in place, and send() must not race with it.
 	p.mu.Lock()
 	state.seq++
 	seq := state.seq
+	conn := state.conn
+	addr := state.addr
 	p.mu.Unlock()
 
-	query, err := client.buildTunnelTXTQueryRaw(state.conn.Domain, VpnProto.BuildOptions{
+	query, err := client.buildTunnelTXTQueryRaw(conn.Domain, VpnProto.BuildOptions{
 		SessionID:      client.sessionID,
 		SessionCookie:  client.sessionCookie,
 		PacketType:     Enums.PACKET_PING,
@@ -461,16 +518,22 @@ func (p *downlinkPump) send(ctx context.Context, state *downlinkPumpState) bool 
 		return false
 	}
 
+	if len(query) < 2 {
+		return false
+	}
+	dnsID := binary.BigEndian.Uint16(query[:2])
+
 	task := writerTask{
 		frames: []encodedOutboundDatagram{{
-			addr:      state.addr,
-			serverKey: state.conn.Key,
+			addr:      addr,
+			serverKey: conn.Key,
 			packet:    query,
 		}},
 	}
 
 	select {
 	case client.encodedTXChannel <- task:
+		p.recordPoll(state, addr.String(), dnsID, time.Now())
 		client.pumpRequests.Add(1)
 		return true
 	case <-ctx.Done():
@@ -479,6 +542,23 @@ func (p *downlinkPump) send(ctx context.Context, state *downlinkPumpState) bool 
 		// Writer queue is full; back off and retry.
 		return false
 	}
+}
+
+// recordPoll registers a poll that was handed to the writer so its reply can be
+// matched by DNS transaction ID. Polls for a resolver that was dropped from the
+// downlink partition are ignored instead of leaking a slot on a detached state.
+func (p *downlinkPump) recordPoll(state *downlinkPumpState, key string, dnsID uint16, sentAt time.Time) {
+	if p == nil || state == nil || key == "" {
+		return
+	}
+
+	// key is the resolver address snapshot taken by send() under p.mu; reading
+	// state.addr here instead would race with refresh(), which rewrites it.
+	p.mu.Lock()
+	if p.states[key] == state {
+		state.pending = append(state.pending, downlinkPoll{dnsID: dnsID, sentAt: sentAt})
+	}
+	p.mu.Unlock()
 }
 
 // maintenance reaps stalled polls and adapts the per-resolver in-flight target
@@ -508,15 +588,11 @@ func (p *downlinkPump) maintain(now time.Time) {
 	defer p.mu.Unlock()
 
 	for _, state := range p.states {
-		// Reap stalled in-flight polls so a dead resolver does not permanently
-		// consume its budget.
-		if state.inflight > 0 && !state.lastSent.IsZero() && now.Sub(state.lastSent) > downloadPumpResponseTimeout {
-			p.inflightTotal -= state.inflight
-			if p.inflightTotal < 0 {
-				p.inflightTotal = 0
-			}
-			state.inflight = 0
-		}
+		// Release poll slots whose reply never arrived. Deadlines are tracked
+		// per poll so a few lost polls do not leak the budget while other polls
+		// on the same resolver keep being answered (which is what happens on
+		// any lossy mobile link).
+		p.expirePollsLocked(state, now)
 
 		// Adapt on real download delivery from the downlink pool, not on bare
 		// PONGs (and not on background traffic): ramping while only PONGs
@@ -543,6 +619,48 @@ func (p *downlinkPump) maintain(now time.Time) {
 				state.target--
 			}
 		}
+	}
+}
+
+// expirePollsLocked releases poll slots whose reply never arrived. Individual
+// send deadlines are used so a few lost polls do not permanently leak budget
+// while newer polls are still being answered; when the resolver has not been
+// sent anything for a whole timeout, every outstanding reservation is discarded
+// at once (this also covers reservations whose send never reached the writer).
+// Must be called with p.mu held.
+func (p *downlinkPump) expirePollsLocked(state *downlinkPumpState, now time.Time) {
+	if state == nil || state.inflight <= 0 {
+		return
+	}
+
+	if !state.lastSent.IsZero() && now.Sub(state.lastSent) > downloadPumpResponseTimeout {
+		p.inflightTotal -= state.inflight
+		if p.inflightTotal < 0 {
+			p.inflightTotal = 0
+		}
+		state.inflight = 0
+		state.pending = state.pending[:0]
+		return
+	}
+
+	cutoff := now.Add(-downloadPumpResponseTimeout)
+	stale := 0
+	for stale < len(state.pending) && state.pending[stale].sentAt.Before(cutoff) {
+		stale++
+	}
+	if stale == 0 {
+		return
+	}
+
+	state.pending = append(state.pending[:0], state.pending[stale:]...)
+	if stale >= state.inflight {
+		state.inflight = 0
+	} else {
+		state.inflight -= stale
+	}
+	p.inflightTotal -= stale
+	if p.inflightTotal < 0 {
+		p.inflightTotal = 0
 	}
 }
 

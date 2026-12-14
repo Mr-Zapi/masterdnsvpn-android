@@ -39,7 +39,7 @@ const (
 )
 
 func (c *Client) InitializeSession(maxAttempts int) error {
-	if c.syncedUploadMTU <= 0 || c.syncedDownloadMTU <= 0 {
+	if c.syncedUploadMTUBytes() <= 0 || c.syncedDownloadMTUBytes() <= 0 {
 		return ErrSessionInitFailed
 	}
 
@@ -164,7 +164,10 @@ func (c *Client) applySessionInitPacket(packet VpnProto.Packet, initPayload []by
 		c.sessionID = sessionAccept.SessionID
 		c.sessionCookie = sessionAccept.SessionCookie
 		c.responseMode = initPayload[0]
-		c.uploadCompression, c.downloadCompression = compression.SplitPair(sessionAccept.CompressionPair)
+		uploadCompression, downloadCompression := compression.SplitPair(sessionAccept.CompressionPair)
+		c.mtuStateMu.Lock()
+		c.uploadCompression, c.downloadCompression = uploadCompression, downloadCompression
+		c.mtuStateMu.Unlock()
 		if sessionAccept.HasClientPolicySync {
 			c.applySessionClientPolicy(sessionAccept.ClientPolicy)
 		}
@@ -245,8 +248,11 @@ func (c *Client) syncSessionPolicyDerivedState() {
 		return
 	}
 
+	c.mtuStateMu.Lock()
 	if c.syncedUploadMTU > 0 {
-		c.syncedUploadMTU = min(c.syncedUploadMTU, c.cfg.MaxUploadMTU)
+		if c.cfg.MaxUploadMTU > 0 {
+			c.syncedUploadMTU = min(c.syncedUploadMTU, c.cfg.MaxUploadMTU)
+		}
 		c.syncedUploadChars = c.encodedCharsForPayload(c.syncedUploadMTU)
 		c.safeUploadMTU = computeSafeUploadMTU(c.syncedUploadMTU, c.mtuCryptoOverhead)
 		c.maxPackedBlocks = VpnProto.CalculateMaxPackedBlocks(c.syncedUploadMTU, 80, c.cfg.MaxPacketsPerBatch)
@@ -256,9 +262,10 @@ func (c *Client) syncSessionPolicyDerivedState() {
 		c.maxPackedBlocks = 1
 	}
 
-	if c.syncedDownloadMTU > 0 {
+	if c.syncedDownloadMTU > 0 && c.cfg.MaxDownloadMTU > 0 {
 		c.syncedDownloadMTU = min(c.syncedDownloadMTU, c.cfg.MaxDownloadMTU)
 	}
+	c.mtuStateMu.Unlock()
 
 	c.closeResolverConnPools()
 
@@ -362,9 +369,9 @@ func (c *Client) buildSessionInitPayload() ([]byte, bool, [4]byte, error) {
 	if c.cfg.BaseEncodeData {
 		payload[0] = mtuProbeBase64Reply
 	}
-	payload[1] = compression.PackPair(c.uploadCompression, c.downloadCompression)
-	binary.BigEndian.PutUint16(payload[2:4], uint16(c.syncedUploadMTU))
-	binary.BigEndian.PutUint16(payload[4:6], uint16(c.syncedDownloadMTU))
+	payload[1] = compression.PackPair(c.uploadCompressionType(), c.downloadCompressionType())
+	binary.BigEndian.PutUint16(payload[2:4], uint16(c.syncedUploadMTUBytes()))
+	binary.BigEndian.PutUint16(payload[4:6], uint16(c.syncedDownloadMTUBytes()))
 	copy(payload[6:10], verifyCode[:])
 	return payload, payload[0] == mtuProbeBase64Reply, verifyCode, nil
 }
@@ -581,18 +588,32 @@ func (c *Client) applySyncedMTUState(uploadMTU int, downloadMTU int, uploadChars
 	if c.cfg.MaxDownloadMTU > 0 && downloadMTU > c.cfg.MaxDownloadMTU {
 		downloadMTU = c.cfg.MaxDownloadMTU
 	}
+	c.mtuStateMu.Lock()
 	c.syncedUploadMTU = uploadMTU
 	c.syncedDownloadMTU = downloadMTU
 	c.syncedUploadChars = uploadChars
 	c.safeUploadMTU = computeSafeUploadMTU(uploadMTU, c.mtuCryptoOverhead)
 	c.maxPackedBlocks = VpnProto.CalculateMaxPackedBlocks(uploadMTU, 80, c.cfg.MaxPacketsPerBatch)
-	c.applySessionCompressionPolicy()
+	c.applySessionCompressionPolicyLocked()
+	c.mtuStateMu.Unlock()
 	if c.log != nil && c.successMTUChecks {
 		c.log.Infof("\U0001F4CF <green>MTU state applied: UP=%d, DOWN=%d</green>", uploadMTU, downloadMTU)
 	}
 }
 
+// applySessionCompressionPolicy recomputes the effective compression types from
+// the current MTU state. Takes the MTU state lock for the caller.
 func (c *Client) applySessionCompressionPolicy() {
+	if c == nil {
+		return
+	}
+	c.mtuStateMu.Lock()
+	c.applySessionCompressionPolicyLocked()
+	c.mtuStateMu.Unlock()
+}
+
+// applySessionCompressionPolicyLocked must be called with mtuStateMu held.
+func (c *Client) applySessionCompressionPolicyLocked() {
 	if c == nil {
 		return
 	}

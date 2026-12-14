@@ -78,7 +78,13 @@ type Client struct {
 	resolverAddrCache map[string]*net.UDPAddr
 	nowFn             func() time.Time
 
-	// MTU States
+	// MTU States. mtuStateMu guards the MTU-derived values below
+	// (syncedUploadMTU, syncedDownloadMTU, syncedUploadChars, safeUploadMTU,
+	// maxPackedBlocks and the negotiated compression types): background MTU
+	// discovery hot-applies them while the packet paths read them, so every
+	// access goes through this lock (see the *MTUBytes/currentMaxPackedBlocks
+	// accessors).
+	mtuStateMu                            sync.RWMutex
 	syncedUploadMTU                       int
 	syncedDownloadMTU                     int
 	syncedUploadChars                     int
@@ -408,6 +414,82 @@ func (c *Client) waitProbeGate(ctx context.Context) error {
 	return (*gate)(ctx)
 }
 
+// syncedUploadMTUBytes returns the current session upload MTU under the MTU
+// state lock. The value is hot-applied by background discovery.
+func (c *Client) syncedUploadMTUBytes() int {
+	if c == nil {
+		return 0
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	return c.syncedUploadMTU
+}
+
+// syncedDownloadMTUBytes returns the current session download MTU.
+func (c *Client) syncedDownloadMTUBytes() int {
+	if c == nil {
+		return 0
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	return c.syncedDownloadMTU
+}
+
+// uploadCompressionType returns the negotiated upload compression type.
+func (c *Client) uploadCompressionType() uint8 {
+	if c == nil {
+		return 0
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	return c.uploadCompression
+}
+
+// downloadCompressionType returns the negotiated download compression type.
+func (c *Client) downloadCompressionType() uint8 {
+	if c == nil {
+		return 0
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	return c.downloadCompression
+}
+
+// currentMaxPackedBlocks returns how many control blocks may be packed into one
+// packet at the current MTU.
+func (c *Client) currentMaxPackedBlocks() int {
+	if c == nil {
+		return 1
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	if c.maxPackedBlocks < 1 {
+		return 1
+	}
+	return c.maxPackedBlocks
+}
+
+// ConcurrencyInfo returns the effective worker / download-pump / MTU-probe
+// concurrency from the loaded config. Diagnostic only (the Android status line
+// used to report the requested formula instead of the applied values).
+func (c *Client) ConcurrencyInfo() (int, int, int) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	return c.cfg.RX_TX_Workers, c.cfg.DownloadPumpConcurrency, c.cfg.MTUTestParallelism
+}
+
+// MTUBytes returns the currently applied session upload/download MTU. Used by
+// the Android layer to log what discovery actually negotiated.
+func (c *Client) MTUBytes() (int, int) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mtuStateMu.RLock()
+	defer c.mtuStateMu.RUnlock()
+	return c.syncedUploadMTU, c.syncedDownloadMTU
+}
+
 // Ready returns a channel that is closed once the local proxy listener is up.
 func (c *Client) Ready() <-chan struct{} {
 	if c == nil || c.readyCh == nil {
@@ -443,6 +525,25 @@ func (c *Client) signalReady() {
 	})
 }
 
+// shutdown tears a running client down at the end of Run. The local proxy
+// listeners are closed first so the SOCKS/DNS ports are released immediately:
+// the final session-close burst below can take up to a second, and a fast
+// Stop -> Start from the Android UI must be able to rebind the same port while
+// that burst is still in flight.
+func (c *Client) shutdown() {
+	if c == nil {
+		return
+	}
+	if c.tcpListener != nil {
+		c.tcpListener.Stop()
+	}
+	if c.dnsListener != nil {
+		c.dnsListener.Stop()
+	}
+	c.notifySessionCloseBurst(time.Second)
+	c.StopAsyncRuntime()
+}
+
 // Run starts the main execution loop of the client.
 func (c *Client) Run(ctx context.Context) error {
 	c.successMTUChecks = false
@@ -456,8 +557,7 @@ func (c *Client) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			c.notifySessionCloseBurst(time.Second)
-			c.StopAsyncRuntime()
+			c.shutdown()
 			return nil
 		default:
 			if !c.successMTUChecks {
@@ -479,21 +579,20 @@ func (c *Client) Run(ctx context.Context) error {
 						// Wait a bit before retrying or exiting if critical
 						select {
 						case <-ctx.Done():
-							c.notifySessionCloseBurst(time.Second)
-							c.StopAsyncRuntime()
+							c.shutdown()
 							return nil
 						case <-time.After(5 * time.Second):
 						}
 						continue
 					}
 
-					if c.syncedUploadMTU <= 0 || c.syncedDownloadMTU <= 0 {
+					uploadMTU, downloadMTU := c.syncedUploadMTUBytes(), c.syncedDownloadMTUBytes()
+					if uploadMTU <= 0 || downloadMTU <= 0 {
 						c.successMTUChecks = false
-						c.log.Errorf("<red>❌ MTU tests failed: Upload MTU: %d, Download MTU: %d</red>", c.syncedUploadMTU, c.syncedDownloadMTU)
+						c.log.Errorf("<red>❌ MTU tests failed: Upload MTU: %d, Download MTU: %d</red>", uploadMTU, downloadMTU)
 						select {
 						case <-ctx.Done():
-							c.notifySessionCloseBurst(time.Second)
-							c.StopAsyncRuntime()
+							c.shutdown()
 							return nil
 						case <-time.After(5 * time.Second):
 						}
@@ -521,8 +620,7 @@ func (c *Client) Run(ctx context.Context) error {
 					c.log.Warnf("<yellow>Session init retry backoff: %s</yellow>", sessionInitRetryDelay)
 					select {
 					case <-ctx.Done():
-						c.notifySessionCloseBurst(time.Second)
-						c.StopAsyncRuntime()
+						c.shutdown()
 						return nil
 					case <-time.After(sessionInitRetryDelay):
 					}
@@ -532,6 +630,15 @@ func (c *Client) Run(ctx context.Context) error {
 
 				sessionInitRetryFailures = 0
 				sessionInitRetryDelay = 0
+
+				// InitializeSession uses its own context, so it can still
+				// succeed after the app asked us to stop. Do not bind the
+				// proxy listeners in that case.
+				if err := ctx.Err(); err != nil {
+					c.shutdown()
+					return nil
+				}
+
 				if err := c.StartAsyncRuntime(ctx); err != nil {
 					c.log.Errorf("<red>❌ Async Runtime failed to launch: %v</red>", err)
 					return err
@@ -556,8 +663,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 			select {
 			case <-ctx.Done():
-				c.notifySessionCloseBurst(time.Second)
-				c.StopAsyncRuntime()
+				c.shutdown()
 				return nil
 			case <-c.sessionResetSignal:
 				c.StopAsyncRuntime()
@@ -568,8 +674,7 @@ func (c *Client) Run(ctx context.Context) error {
 				c.log.Warnf("<yellow>Session reset requested, retrying in %s</yellow>", sessionInitRetryDelay)
 				select {
 				case <-ctx.Done():
-					c.notifySessionCloseBurst(time.Second)
-					c.StopAsyncRuntime()
+					c.shutdown()
 					return nil
 				case <-time.After(sessionInitRetryDelay):
 				}

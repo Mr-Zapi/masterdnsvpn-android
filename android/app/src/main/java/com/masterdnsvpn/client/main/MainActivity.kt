@@ -157,6 +157,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPowerTapped() {
+        if (connecting) {
+            // A connect is already in flight; a second one races the first.
+            Toast.makeText(this, "Connecting\u2026", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isRunning()) {
             connecting = false
             val intent = Intent(this, MasterDnsVpnService::class.java)
@@ -235,7 +240,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun onBatteryTapped() {
         if (isIgnoringBatteryOptimizations()) {
-            Toast.makeText(this, "Background access already allowed", Toast.LENGTH_SHORT).show()
+            if (isColorOsFamily()) {
+                // The exemption is granted, but ColorOS/Realme still freezes the
+                // app in sleep unless Auto-launch / background activity is on.
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                    Toast.makeText(
+                        this,
+                        "Enable Auto-launch and allow background activity for this app",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (_: Exception) {
+                    Toast.makeText(this, "Open app settings and allow background activity", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                Toast.makeText(this, "Background access already allowed", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         launchBatteryOptimizationRequest()
@@ -246,12 +271,26 @@ class MainActivity : AppCompatActivity() {
         val accent = ContextCompat.getColor(this, R.color.accent)
         val warning = ContextCompat.getColor(this, R.color.warning)
         if (isIgnoringBatteryOptimizations()) {
-            batteryText.text = "Background access allowed \u2013 tunnel stays alive in sleep"
+            // Battery exemption is not enough on ColorOS/Realme UI: their Hans
+            // manager freezes "background" apps during sleep even when they run
+            // a foreground service, which kills the tunnel. Auto-launch and
+            // "allow background activity" are the switches that prevent it.
+            batteryText.text = if (isColorOsFamily()) {
+                "Background allowed \u2013 also enable Auto-launch and allow background activity in system settings"
+            } else {
+                "Background access allowed \u2013 tunnel stays alive in sleep"
+            }
             batteryText.setTextColor(accent)
         } else {
             batteryText.text = "Restricted \u2013 tap to stop the tunnel disconnecting in sleep"
             batteryText.setTextColor(warning)
         }
+    }
+
+    /** ColorOS, Realme UI and OxygenOS ship the "Hans" app freezer. */
+    private fun isColorOsFamily(): Boolean {
+        val maker = Build.MANUFACTURER.lowercase()
+        return maker.contains("oppo") || maker.contains("realme") || maker.contains("oneplus")
     }
 
     private fun saveInputs() {

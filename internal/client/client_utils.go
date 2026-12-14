@@ -40,6 +40,13 @@ func randomBytes(length int) ([]byte, error) {
 
 // fragmentPayload splits a payload into chunks of max mtu size.
 func fragmentPayload(payload []byte, mtu int) [][]byte {
+	if mtu <= 0 {
+		// A zero/negative MTU would make the loop below spin forever (or OOM)
+		// while appending zero-length fragments. Keep the payload whole; the
+		// caller's packet builder will reject an oversized chunk if that is
+		// really a problem.
+		return [][]byte{payload}
+	}
 	if len(payload) <= mtu {
 		return [][]byte{payload}
 	}

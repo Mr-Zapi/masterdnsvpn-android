@@ -67,11 +67,32 @@ type scanJSONResponse struct {
 // The returned JSON is: {"tested":N,"ok":M,"cancelled":bool,
 // "results":[{"resolver":"1.2.3.4:53","domain":"...","ok":true,"rttMs":12,
 // "upMtu":120,"downMtu":300,"reason":"ok"}]}
-func TestResolvers(filesDir string, configB64 string, candidatesText string, maxPps int, timeoutSec float64, fullMtu bool) (string, error) {
+func TestResolvers(filesDir string, configB64 string, candidatesText string, maxPps int, timeoutSec float64, fullMtu bool) (out string, err error) {
 	if !scanActive.CompareAndSwap(false, true) {
 		return "", fmt.Errorf("a scan is already running")
 	}
-	defer scanActive.Store(false)
+
+	// Publish cancellation before any of the (potentially slow) config and
+	// bootstrap work below, so CancelScan is never silently dropped.
+	ctx, cancel := context.WithCancel(context.Background())
+	scanMu.Lock()
+	scanCancel = cancel
+	scanMu.Unlock()
+	defer func() {
+		scanMu.Lock()
+		scanCancel = nil
+		scanMu.Unlock()
+		cancel()
+		scanActive.Store(false)
+	}()
+
+	// Never let a panic cross the JNI boundary: an unrecovered Go panic aborts
+	// the whole Android process.
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = "", fmt.Errorf("resolver scan panicked: %v", r)
+		}
+	}()
 
 	if candidatesText == "" {
 		return "", fmt.Errorf("no candidate resolvers provided")
@@ -135,16 +156,14 @@ func TestResolvers(filesDir string, configB64 string, candidatesText string, max
 		return "", fmt.Errorf("bootstrap client: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	scanMu.Lock()
-	scanCancel = cancel
-	scanMu.Unlock()
-	defer func() {
-		scanMu.Lock()
-		scanCancel = nil
-		scanMu.Unlock()
-		cancel()
-	}()
+	if ctx.Err() != nil {
+		// Cancelled while loading/bootstrapping: report an empty cancelled scan.
+		encoded, marshalErr := json.Marshal(scanJSONResponse{Cancelled: true, Results: []scanJSONResult{}})
+		if marshalErr != nil {
+			return "", fmt.Errorf("encode scan result: %w", marshalErr)
+		}
+		return string(encoded), nil
+	}
 
 	results := app.ProbeResolvers(ctx, client.ResolverProbeOptions{
 		Timeout:             time.Duration(timeout * float64(time.Second)),
@@ -171,9 +190,10 @@ func TestResolvers(filesDir string, configB64 string, candidatesText string, max
 		}
 	})
 
+	// Count from the final results rather than the quick-phase counters: the
+	// FullMTU phase can reject resolvers after onResult already counted them, so
+	// the aggregate must reflect the results actually returned.
 	response := scanJSONResponse{
-		Tested:    int(scanTested.Load()),
-		OK:        int(scanOK.Load()),
 		Cancelled: ctx.Err() != nil,
 		Results:   make([]scanJSONResult, 0, len(results)),
 	}
@@ -181,6 +201,10 @@ func TestResolvers(filesDir string, configB64 string, candidatesText string, max
 	for _, r := range results {
 		if r.Resolver == "" {
 			continue
+		}
+		response.Tested++
+		if r.OK {
+			response.OK++
 		}
 		response.Results = append(response.Results, scanJSONResult{
 			Resolver:    r.Resolver,

@@ -127,14 +127,14 @@ func (c *Client) logMTUCompletion(validConns []Connection) {
 	)
 	c.log.Infof(
 		"<cyan>[MTU RESULTS]</cyan> Selected Synced Upload MTU: <yellow>%d</yellow> | Selected Synced Download MTU: <yellow>%d</yellow>",
-		c.syncedUploadMTU,
-		c.syncedDownloadMTU,
+		c.syncedUploadMTUBytes(),
+		c.syncedDownloadMTUBytes(),
 	)
 	c.log.Infof("%s", strings.Repeat("=", 80))
 	c.log.Infof(
 		"<green>Global MTU Configuration -> Upload: <cyan>%d</cyan>, Download: <cyan>%d</cyan></green>",
-		c.syncedUploadMTU,
-		c.syncedDownloadMTU,
+		c.syncedUploadMTUBytes(),
+		c.syncedDownloadMTUBytes(),
 	)
 }
 

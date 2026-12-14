@@ -244,7 +244,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 		var finalPacketType uint8
 		var finalPayload []byte
 		wasPacked := false
-		maxBlocks := c.maxPackedBlocks
+		maxBlocks := c.currentMaxPackedBlocks()
 		if maxBlocks < 1 {
 			maxBlocks = 1
 		}
@@ -355,7 +355,7 @@ func (c *Client) asyncStreamDispatcher(ctx context.Context) {
 			PacketType:    finalPacketType,
 			CompressionType: func() uint8 {
 				if wasPacked {
-					return c.uploadCompression
+					return c.uploadCompressionType()
 				}
 				return item.CompressionType
 			}(),

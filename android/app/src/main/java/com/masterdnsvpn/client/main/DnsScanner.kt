@@ -35,8 +35,23 @@ class DnsScanner {
         val cancelled: Boolean,
         val results: List<ScanResult>
     ) {
+        /**
+         * Working resolvers, best first. The tunnel's session MTU is effectively
+         * the minimum across the active resolvers, so a big download MTU is worth
+         * more than a few milliseconds of RTT: rank by download MTU, then upload
+         * MTU, then latency. Scans run without "full MTU" report 0 for both and
+         * fall back to pure RTT ordering.
+         */
         fun okResolvers(): List<String> =
-            results.filter { it.ok }.sortedBy { it.rttMs }.map { it.resolver }
+            results.asSequence()
+                .filter { it.ok }
+                .sortedWith(
+                    compareByDescending<ScanResult> { it.downMtu }
+                        .thenByDescending { it.upMtu }
+                        .thenBy { it.rttMs }
+                )
+                .map { it.resolver }
+                .toList()
     }
 
     data class Progress(

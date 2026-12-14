@@ -82,6 +82,7 @@ const maxProbeResponseBytes = 65535
 type pendingProbe struct {
 	index    int
 	addr     *net.UDPAddr
+	dnsID    uint16
 	size     int
 	attempts int
 	sentAt   time.Time
@@ -387,10 +388,16 @@ func (s *resolverScan) send(index int, attempts int) {
 		return
 	}
 
+	dnsID := uint16(0)
+	if len(query) >= 2 {
+		dnsID = binary.BigEndian.Uint16(query[:2])
+	}
+
 	s.mu.Lock()
 	s.pending[code] = &pendingProbe{
 		index:    index,
 		addr:     addr,
+		dnsID:    dnsID,
 		size:     probeSize,
 		attempts: attempts,
 		sentAt:   time.Now(),
@@ -424,7 +431,7 @@ func (s *resolverScan) readLoop(sock *net.UDPConn) {
 			return
 		}
 		_ = sock.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		n, _, err := sock.ReadFromUDP(buf)
+		n, from, err := sock.ReadFromUDP(buf)
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -451,6 +458,17 @@ func (s *resolverScan) readLoop(sock *net.UDPConn) {
 		probe, ok := s.pending[code]
 		s.mu.Unlock()
 		if !ok {
+			continue
+		}
+
+		// The reply must come from the resolver that was probed and echo that
+		// query's DNS transaction ID. Without this a resolver that received its
+		// own probe (and can predict the next sequential probe codes) could
+		// answer on behalf of other candidates and poison the scan results.
+		if probe.addr == nil || from == nil || from.String() != probe.addr.String() {
+			continue
+		}
+		if n < 2 || binary.BigEndian.Uint16(buf[:2]) != probe.dnsID {
 			continue
 		}
 

@@ -396,7 +396,7 @@ func (c *Client) handleSOCKSConnect(ctx context.Context, conn net.Conn, addr str
 		return
 	}
 
-	fragments := fragmentPayload(targetPayload, c.syncedUploadMTU)
+	fragments := fragmentPayload(targetPayload, c.syncedUploadMTUBytes())
 	total := uint8(len(fragments))
 	sn := uint16(0)
 

@@ -18,6 +18,10 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.util.Log
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import mobile.Mobile
 import mobile.Protector
 
@@ -45,6 +49,11 @@ class MasterDnsVpnService : VpnService() {
         const val DEFAULT_RESOLVER_POOL_SIZE = 32
 
         private const val TAG = "MasterDnsVPN"
+        private const val EVENTS_FILE = "vpn-events.log"
+        private const val EVENTS_MAX_BYTES = 256 * 1024L
+        private const val WATCHDOG_INTERVAL_MS = 15_000L
+        private const val RESTART_MIN_INTERVAL_MS = 60_000L
+        private const val RESTART_MAX_ATTEMPTS = 3
         private const val MTU = 1500
         private const val SOCKS_PORT = 18000
         private const val CHANNEL_ID = "masterdnsvpn"
@@ -86,12 +95,43 @@ class MasterDnsVpnService : VpnService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // True for the whole duration of startTunnel(). A redelivered CONNECT (or a
+    // double tap) must not establish a second TUN: the second Mobile.start gets
+    // "already running" and the error path would tear down the first, healthy
+    // tunnel. Observed in vpn-events.log on 14:50.
+    @Volatile
+    private var startingTunnel = false
+
+    // True only between a successful Mobile.start() and the moment the tunnel is
+    // stopped. The watchdog uses it to notice a client that died on its own.
+    @Volatile
+    private var tunnelUp = false
+
+    private var restartAttempts = 0
+    private var lastRestartAt = 0L
+    private var lastRefreshRequestAt = 0L
+    private var lastValidated = true
+
+    // Crash/diagnosis trail that survives process death: sleep-related stops are
+    // otherwise impossible to explain after the fact (logcat may have rotated).
+    private val eventsFile by lazy { File(filesDir, EVENTS_FILE) }
+
+    private val watchdog = object : Runnable {
+        override fun run() {
+            monitorTunnel()
+            mainHandler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        logEvent("service created")
         registerNetworkCallback()
+        mainHandler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        logEvent("onStartCommand action=${intent?.action ?: "null"} startId=$startId")
         if (intent?.action == ACTION_DISCONNECT) {
             stopTunnel()
             return START_NOT_STICKY
@@ -104,6 +144,14 @@ class MasterDnsVpnService : VpnService() {
 
         if (Mobile.isRunning()) {
             Log.w(TAG, "already running")
+            updateNotification("Connected")
+            return START_REDELIVER_INTENT
+        }
+
+        if (startingTunnel) {
+            // A start is already in flight (it can take ~10 s with a large
+            // resolver list). Starting another one would fail and kill this one.
+            logEvent("ignoring CONNECT: a start is already in progress")
             return START_REDELIVER_INTENT
         }
 
@@ -138,12 +186,24 @@ class MasterDnsVpnService : VpnService() {
     }
 
     private fun startTunnel(configB64: String, resolvers: String, uplinkPercent: Int, downlinkPercent: Int, resolverPoolSize: Int) {
+        if (startingTunnel) {
+            logEvent("startTunnel ignored: a start is already in progress")
+            return
+        }
+        startingTunnel = true
         stopping = false
+        tunnelUp = false
         clearLastError()
         if (Mobile.isRunning()) {
+            startingTunnel = false
             Log.w(TAG, "already running")
             return
         }
+
+        logEvent(
+            "startTunnel: resolvers=${resolvers.lineSequence().count()} uplink=$uplinkPercent " +
+                "downlink=$downlinkPercent pool=$resolverPoolSize batteryExempt=${isIgnoringBatteryOptimizations()}"
+        )
 
         // Persist for sticky/redelivered restarts.
         prefs().edit()
@@ -184,6 +244,7 @@ class MasterDnsVpnService : VpnService() {
         }
 
         if (tun == null) {
+            startingTunnel = false
             Log.e(TAG, "TUN interface is null")
             setLastError("could not establish the VPN interface")
             stopTunnel()
@@ -196,6 +257,7 @@ class MasterDnsVpnService : VpnService() {
         // Go the sole owner; the tun2socks engine closes it on Mobile.stop().
         val fd = tun.detachFd()
         tunFd = fd
+        logEvent("tun established fd=$fd")
 
         Thread {
             try {
@@ -216,8 +278,21 @@ class MasterDnsVpnService : VpnService() {
                 )
                 updateNotification("Connected")
                 Log.i(TAG, "tunnel started")
+                startingTunnel = false
+                tunnelUp = true
+                restartAttempts = 0
+                logEvent("client started ${runCatching { Mobile.status() }.getOrDefault("")}")
             } catch (e: Exception) {
+                startingTunnel = false
                 Log.e(TAG, "Mobile.start failed", e)
+                tunnelUp = false
+                logEvent("Mobile.start failed: ${e.message}")
+                if (e.message?.contains("already running") == true) {
+                    // Another start owns the tunnel; tearing it down here is
+                    // what made the VPN drop. Leave it alone.
+                    logEvent("ignoring duplicate start failure")
+                    return@Thread
+                }
                 setLastError(e.message ?: "failed to start the tunnel")
                 stopTunnel()
             }
@@ -230,6 +305,8 @@ class MasterDnsVpnService : VpnService() {
     private fun stopTunnel() {
         if (stopping) return
         stopping = true
+        tunnelUp = false
+        logEvent("stopTunnel: wasRunning=${runCatching { Mobile.isRunning() }.getOrDefault(false)} fd=$tunFd")
         releaseWakeLock()
 
         // Mobile.stop() drives tun2socks engine.Stop(), which blocks on the
@@ -273,6 +350,8 @@ class MasterDnsVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        logEvent("service destroyed")
+        mainHandler.removeCallbacks(watchdog)
         unregisterNetworkCallback()
         stopTunnel()
         super.onDestroy()
@@ -283,6 +362,7 @@ class MasterDnsVpnService : VpnService() {
     // the UI can stay stuck in a "Connected" state that no longer routes.
     override fun onRevoke() {
         Log.w(TAG, "VPN revoked by system; tearing down")
+        logEvent("VPN revoked by the system")
         setLastError("VPN was revoked by the system")
         stopTunnel()
         super.onRevoke()
@@ -297,23 +377,29 @@ class MasterDnsVpnService : VpnService() {
                 // app's own default network is the VPN, so a default-network
                 // callback would never see the radio/Wi-Fi dropping.
                 underlyingNetworkLost = true
+                logEvent("network lost: $network")
             }
 
             override fun onAvailable(network: Network) {
                 // Ignore the callback that fires immediately on registration;
                 // only rebuild once the underlying network actually came back.
+                logEvent("network available: $network (lost=$underlyingNetworkLost)")
                 if (!underlyingNetworkLost) return
                 underlyingNetworkLost = false
-                if (Mobile.isRunning()) {
-                    Log.i(TAG, "underlying network available; requesting session refresh")
-                    Thread {
-                        try {
-                            Mobile.notifyNetworkChanged()
-                        } catch (e: Throwable) {
-                            Log.w(TAG, "notifyNetworkChanged failed", e)
-                        }
-                    }.start()
-                }
+                Log.i(TAG, "underlying network available; requesting session refresh")
+                requestNetworkRefresh("network available")
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                // Handovers (Wi-Fi <-> cellular) can move VALIDATED to another
+                // network without a matching onLost/onAvailable pair. Rebuild
+                // the session when the validated state appears.
+                val validated =
+                    capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (validated == lastValidated) return
+                lastValidated = validated
+                logEvent("network validated=$validated: $network")
+                if (validated) requestNetworkRefresh("network validated")
             }
         }
         val request = NetworkRequest.Builder()
@@ -328,6 +414,22 @@ class MasterDnsVpnService : VpnService() {
         }
     }
 
+    private fun requestNetworkRefresh(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshRequestAt < 5_000L) return
+        lastRefreshRequestAt = now
+        if (!runCatching { Mobile.isRunning() }.getOrDefault(false)) return
+        logEvent("network refresh requested ($reason)")
+        Thread {
+            try {
+                Mobile.notifyNetworkChanged()
+            } catch (e: Throwable) {
+                Log.w(TAG, "notifyNetworkChanged failed", e)
+                logEvent("notifyNetworkChanged failed: ${e.message}")
+            }
+        }.start()
+    }
+
     private fun unregisterNetworkCallback() {
         val cb = networkCallback ?: return
         networkCallback = null
@@ -336,6 +438,99 @@ class MasterDnsVpnService : VpnService() {
             cm.unregisterNetworkCallback(cb)
         } catch (e: Throwable) {
             Log.w(TAG, "unregisterNetworkCallback failed", e)
+        }
+    }
+
+    // ---------------------------------------------------------------- logging
+
+    /**
+     * Appends one line to files/vpn-events.log (rotated at 256 KiB). The file is
+     * the post-mortem for "the VPN stopped while the phone was asleep": logcat
+     * usually rotates before the user notices, and a killed process leaves no
+     * other trace.
+     */
+    private fun logEvent(message: String) {
+        Log.i(TAG, message)
+        try {
+            synchronized(eventsFile) {
+                if (eventsFile.length() > EVENTS_MAX_BYTES) {
+                    val rotated = File(filesDir, "$EVENTS_FILE.1")
+                    rotated.delete()
+                    eventsFile.renameTo(rotated)
+                }
+                val stamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+                eventsFile.appendText("$stamp $message\n")
+            }
+        } catch (_: Throwable) {
+            // Diagnostics must never break the tunnel.
+        }
+    }
+
+    // ------------------------------------------------------- tunnel watchdog
+
+    /**
+     * Runs every 15 s while the tunnel is up. If the Go client died on its own
+     * (Mobile.isRunning() flipped to false without a stop request), the tunnel
+     * is dead even though the foreground service and notification are still
+     * "Connected". Reconnect a bounded number of times, then give up loudly.
+     */
+    private fun monitorTunnel() {
+        if (stopping || !tunnelUp) return
+        val clientRunning = try {
+            Mobile.isRunning()
+        } catch (_: Throwable) {
+            false
+        }
+        if (clientRunning) return
+
+        val reason = try {
+            Mobile.lastError()
+        } catch (_: Throwable) {
+            ""
+        }
+        tunnelUp = false
+        logEvent("watchdog: client stopped unexpectedly (${reason.ifBlank { "no reason reported" }})")
+        setLastError(reason.ifBlank { "tunnel stopped unexpectedly" })
+
+        val now = System.currentTimeMillis()
+        if (now - lastRestartAt > 10 * 60_000L) restartAttempts = 0
+        if (restartAttempts < RESTART_MAX_ATTEMPTS && now - lastRestartAt >= RESTART_MIN_INTERVAL_MS) {
+            restartAttempts++
+            lastRestartAt = now
+            logEvent("watchdog: reconnecting (attempt $restartAttempts/$RESTART_MAX_ATTEMPTS)")
+            restartTunnel()
+        } else {
+            logEvent("watchdog: reconnect budget exhausted, stopping service")
+            stopTunnel()
+        }
+    }
+
+    private fun restartTunnel() {
+        val p = prefs()
+        val config = p.getString(PREF_CONFIG_B64, "").orEmpty()
+        val resolvers = p.getString(PREF_RESOLVERS, "").orEmpty()
+        if (config.isBlank() || resolvers.isBlank()) {
+            logEvent("watchdog: no persisted config/resolvers to reconnect with")
+            stopTunnel()
+            return
+        }
+        updateNotification("Reconnecting...")
+        startTunnel(
+            config,
+            resolvers,
+            p.getInt(PREF_UPLINK_PERCENT, DEFAULT_UPLINK_PERCENT),
+            p.getInt(PREF_DOWNLINK_PERCENT, DEFAULT_DOWNLINK_PERCENT),
+            p.getInt(PREF_RESOLVER_POOL_SIZE, DEFAULT_RESOLVER_POOL_SIZE)
+        )
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            false
         }
     }
 

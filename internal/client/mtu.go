@@ -11,6 +11,7 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1056,9 +1057,9 @@ func (c *Client) recheckInactiveResolver(ctx context.Context, conn Connection) {
 		return
 	}
 
-	conn.UploadMTUBytes = c.syncedUploadMTU
-	conn.UploadMTUChars = c.encodedCharsForPayload(c.syncedUploadMTU)
-	conn.DownloadMTUBytes = c.syncedDownloadMTU
+	conn.UploadMTUBytes = c.syncedUploadMTUBytes()
+	conn.UploadMTUChars = c.encodedCharsForPayload(c.syncedUploadMTUBytes())
+	conn.DownloadMTUBytes = c.syncedDownloadMTUBytes()
 
 	if !c.balancer.SetConnectionMTU(
 		conn.Key,
@@ -1086,7 +1087,7 @@ func (c *Client) recheckResolverUploadMTU(ctx context.Context, conn Connection, 
 		if ctx.Err() != nil {
 			return false
 		}
-		passed, _, err := c.sendUploadMTUProbe(ctx, conn, transport, c.syncedUploadMTU, timeout, mtuProbeOptions{
+		passed, _, err := c.sendUploadMTUProbe(ctx, conn, transport, c.syncedUploadMTUBytes(), timeout, mtuProbeOptions{
 			Quiet:   true,
 			IsRetry: attempt > 0,
 		})
@@ -1104,7 +1105,7 @@ func (c *Client) recheckResolverDownloadMTU(ctx context.Context, conn Connection
 			return false
 		}
 
-		passed, _, err := c.sendDownloadMTUProbe(ctx, conn, transport, c.syncedDownloadMTU, c.syncedUploadMTU, timeout, mtuProbeOptions{
+		passed, _, err := c.sendDownloadMTUProbe(ctx, conn, transport, c.syncedDownloadMTUBytes(), c.syncedUploadMTUBytes(), timeout, mtuProbeOptions{
 			Quiet:   true,
 			IsRetry: attempt > 0,
 		})
@@ -1184,7 +1185,7 @@ func (c *Client) confirmResolverDown(conn *Connection, window time.Duration) boo
 		timeout = time.Second
 	}
 
-	mtuSize := c.syncedUploadMTU
+	mtuSize := c.syncedUploadMTUBytes()
 	if mtuSize < 32 {
 		mtuSize = 32
 	}
@@ -1901,10 +1902,23 @@ func (c *Client) buildMTUProbePayload(length int) ([]byte, uint32, bool, error) 
 		payload[0] = mtuProbeBase64Reply
 	}
 
-	code := c.mtuProbeCounter.Add(1)
+	code := c.nextMTUProbeCode()
 	binary.BigEndian.PutUint32(payload[1:1+mtuProbeCodeLength], code)
 
 	return payload, code, useBase64, nil
+}
+
+// nextMTUProbeCode returns the correlation code for one MTU/probe request. It is
+// random rather than a sequential counter so an untrusted resolver cannot
+// predict the codes of probes aimed at other resolvers (the resolver scan
+// accepts a reply only when its source address and DNS ID also match, but a
+// predictable code would still weaken that check).
+func (c *Client) nextMTUProbeCode() uint32 {
+	var raw [4]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return binary.BigEndian.Uint32(raw[:])
+	}
+	return c.mtuProbeCounter.Add(1)
 }
 
 func averageMTUProbeRTT(values ...time.Duration) time.Duration {

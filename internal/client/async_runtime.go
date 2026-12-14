@@ -321,6 +321,11 @@ func (c *Client) StartAsyncRuntime(parentCtx context.Context) error {
 	// 1. Ensure any previous instance is completely stopped.
 	c.StopAsyncRuntime()
 
+	// Never bind listener ports for a session that is already being torn down.
+	if err := parentCtx.Err(); err != nil {
+		return err
+	}
+
 	// 2. Setup session context.
 	runtimeCtx, cancel := context.WithCancel(parentCtx)
 	c.asyncCancel = cancel
@@ -924,9 +929,6 @@ func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr s
 	// reset the session idle watchdog.
 	c.touchInbound()
 
-	// Settle the downlink pump's in-flight budget for the resolver that replied.
-	c.noteDownlinkResponse(addr, len(data))
-
 	// 1. Extract VPN Packet from DNS Response
 	vpnPacket, err := DnsParser.ExtractVPNResponse(data, c.responseMode == mtuProbeBase64Reply)
 	if err != nil {
@@ -955,6 +957,12 @@ func (c *Client) handleInboundPacket(data []byte, addr *net.UDPAddr, localAddr s
 		// c.log.Debugf("\U0001F6A8 <red>Failed to parse VPN packet from DNS response: %v from %v</red>", err, addr)
 		return
 	}
+
+	// Settle the downlink pump's in-flight budget for the poll this reply
+	// answers. Only parsed replies are considered, and the pump matches them by
+	// DNS transaction ID, so upload traffic on shared resolvers and unsolicited
+	// datagrams cannot release (or fake) poll slots.
+	c.noteDownlinkResponse(addr, data)
 
 	c.balancer.TrackResolverSuccess(
 		data,

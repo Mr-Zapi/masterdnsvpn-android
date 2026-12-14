@@ -45,8 +45,10 @@ func TestDownlinkPumpReserveAndResponseSettleInFlight(t *testing.T) {
 		t.Fatalf("expected 1 in-flight poll, got %d", state.inflight)
 	}
 
+	pump.recordPoll(state, state.addr.String(), 0x4242, time.Now())
+
 	before := c.pumpResponses.Load()
-	pump.noteResponse(state.addr, 400)
+	pump.noteResponse(state.addr, 0x4242, 400)
 	if c.pumpResponses.Load() != before+1 {
 		t.Fatal("expected a response to be counted")
 	}
@@ -56,6 +58,62 @@ func TestDownlinkPumpReserveAndResponseSettleInFlight(t *testing.T) {
 	pump.mu.Unlock()
 	if inflight != 0 {
 		t.Fatalf("expected in-flight to settle to 0, got %d", inflight)
+	}
+}
+
+func TestDownlinkPumpIgnoresUnmatchedReplies(t *testing.T) {
+	pump, c := newTestDownlinkPump(t, 25)
+
+	state := pump.reserve(time.Now())
+	if state == nil {
+		t.Fatal("expected to reserve an in-flight slot")
+	}
+	pump.recordPoll(state, state.addr.String(), 0x1111, time.Now())
+
+	before := c.pumpResponses.Load()
+	// A reply that does not echo a poll's DNS transaction ID (an upload reply
+	// on a shared resolver, or an unsolicited datagram) must not settle a slot.
+	pump.noteResponse(state.addr, 0x9999, 400)
+
+	pump.mu.Lock()
+	inflight := state.inflight
+	pump.mu.Unlock()
+	if inflight != 1 {
+		t.Fatalf("expected unmatched reply to leave in-flight at 1, got %d", inflight)
+	}
+	if c.pumpResponses.Load() != before {
+		t.Fatal("expected unmatched reply not to be counted as a pump response")
+	}
+}
+
+func TestDownlinkPumpExpiresLostPollsWhileStillSending(t *testing.T) {
+	pump, _ := newTestDownlinkPump(t, 25)
+
+	now := time.Now()
+	// First poll is lost and its deadline has passed.
+	lost := pump.reserve(now)
+	if lost == nil {
+		t.Fatal("expected to reserve the first in-flight slot")
+	}
+	pump.recordPoll(lost, lost.addr.String(), 1, now.Add(-2*downloadPumpResponseTimeout))
+
+	// A second poll was sent recently, so lastSent stays fresh and the
+	// dead-resolver reset must not fire.
+	now = now.Add(5 * time.Millisecond)
+	live := pump.reserve(now)
+	if live == nil {
+		t.Fatal("expected to reserve the second in-flight slot")
+	}
+	pump.recordPoll(live, live.addr.String(), 2, now)
+
+	pump.maintain(now)
+
+	pump.mu.Lock()
+	inflight := lost.inflight
+	pending := len(lost.pending)
+	pump.mu.Unlock()
+	if inflight != 1 || pending != 1 {
+		t.Fatalf("expected only the fresh poll to remain, got in-flight=%d pending=%d", inflight, pending)
 	}
 }
 

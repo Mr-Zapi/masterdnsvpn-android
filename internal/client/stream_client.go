@@ -127,7 +127,7 @@ func (c *Client) new_stream(streamID uint16, conn net.Conn, targetPayload []byte
 	}
 
 	// Initialize and start the highly-optimized ARQ engine (Ported from Python)
-	mtu := c.syncedUploadMTU
+	mtu := c.syncedUploadMTUBytes()
 	if mtu <= 0 {
 		mtu = 1200 // Safe default
 	}
@@ -150,7 +150,7 @@ func (c *Client) new_stream(streamID uint16, conn net.Conn, targetPayload []byte
 		ControlPacketTTL:            c.cfg.ARQControlPacketTTLSeconds,
 		TerminalDrainTimeout:        c.cfg.ARQTerminalDrainTimeoutSec,
 		TerminalAckWaitTimeout:      c.cfg.ARQTerminalAckWaitTimeoutSec,
-		CompressionType:             c.uploadCompression,
+		CompressionType:             c.uploadCompressionType(),
 		IsClient:                    true,
 	}
 
@@ -574,7 +574,7 @@ func (c *Client) InitVirtualStream0() {
 		CreateTime: time.Now(),
 	}
 
-	mtu := c.syncedUploadMTU
+	mtu := c.syncedUploadMTUBytes()
 	if mtu <= 0 {
 		mtu = 1200
 	}
@@ -597,7 +597,7 @@ func (c *Client) InitVirtualStream0() {
 		ControlPacketTTL:            999999.0,
 		TerminalDrainTimeout:        c.cfg.ARQTerminalDrainTimeoutSec,
 		TerminalAckWaitTimeout:      c.cfg.ARQTerminalAckWaitTimeoutSec,
-		CompressionType:             c.uploadCompression,
+		CompressionType:             c.uploadCompressionType(),
 	}
 
 	conn := newFakeConn()
